@@ -116,6 +116,16 @@ EXECUTOR = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_WORKERS, thread_name_pr
 DATA_LOCK = threading.Lock()
 MAIN_LOOP = None
 
+def ensure_main_loop():
+    """Store the active asyncio loop so worker threads can publish live updates."""
+    global MAIN_LOOP
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if MAIN_LOOP is None or MAIN_LOOP.is_closed() or MAIN_LOOP != running_loop:
+        MAIN_LOOP = running_loop
+
 # File for persistent storage
 DATA_FILE = "bot_data.json"
 
@@ -2059,6 +2069,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await reply_to_update(update, help_text, parse_mode='HTML')
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ensure_main_loop()
     user_id = str(update.effective_user.id)
     username = update.effective_user.username or "Unknown"
     is_admin = update.effective_user.id in ADMIN_USER_IDS
@@ -2083,6 +2094,24 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         status_lines.append(f"⏰ <b>{bs('Days Left')}:</b> {days_left}")
         status_lines.append(f"📊 <b>{bs('Allowed Accounts')}:</b> {subscription['allowed_accounts']}")
         status_lines.append(f"📈 <b>{bs('Accounts Processed')}:</b> {subscription.get('total_processed', 0)}")
+
+    user_processes = [p for p in PROCESS_HISTORY.values() if str(p.get("user_id")) == user_id]
+    if user_processes:
+        latest_process = max(user_processes, key=lambda p: p.get("start_time", datetime.min))
+        status_lines.append("")
+        status_lines.append(f"{pe('online')} <b>{bs('Current FB Fixing Status')}:</b>")
+        status_lines.append(f"├ {bs('Process ID')}: <code>{latest_process.get('process_id', '-')}</code>")
+        status_lines.append(f"├ {bs('Queue State')}: <b>{bs(latest_process.get('status', 'unknown').upper())}</b>")
+        status_lines.append(f"├ {bs('FB Fix State')}: <b>{bs(latest_process.get('fb_status', 'Waiting'))}</b>")
+        status_lines.append(
+            f"├ {bs('Current Step')}: <b>{latest_process.get('current_step', 0)}/6</b> - "
+            f"{bs(latest_process.get('current_step_title', 'Queued'))}"
+        )
+        detail = latest_process.get("status_detail")
+        if detail:
+            status_lines.append(f"└ {bs('Detail')}: <i>{bs(detail)}</i>")
+        else:
+            status_lines.append(f"└ {bs('Last Update')}: {latest_process.get('last_update', datetime.now()).strftime('%H:%M:%S')}")
     
     status_lines.append("")
     status_lines.append(f"{pe('bolt')} <b>{bs('High-Concurrency Queue Engine')}:</b>")
@@ -2479,6 +2508,7 @@ def send_admin_log_sync(bot, message_text):
 
 async def process_account(update, context, account_data, user_id, username):
     """Process account(s) using high-concurrency queue and live Telegram status updates"""
+    ensure_main_loop()
     try:
         process_id = str(uuid.uuid4())[:8]
         
@@ -2486,14 +2516,21 @@ async def process_account(update, context, account_data, user_id, username):
             active_count = len([p for p in PROCESS_HISTORY.values() if p.get("status") == "processing"])
             queued_count = len([p for p in PROCESS_HISTORY.values() if p.get("status") == "queued"])
             queue_pos = queued_count + 1
+            now = datetime.now()
             
             PROCESS_HISTORY[process_id] = {
+                "process_id": process_id,
                 "user_id": str(user_id),
                 "username": username,
-                "start_time": datetime.now(),
+                "start_time": now,
                 "status": "queued" if active_count >= MAX_CONCURRENT_WORKERS else "processing",
                 "account_data": account_data,
-                "queue_position": queue_pos
+                "queue_position": queue_pos,
+                "fb_status": "Queued",
+                "current_step": 0,
+                "current_step_title": "Queued for worker",
+                "status_detail": "Waiting for available worker slot",
+                "last_update": now
             }
             global TOTAL_PROCESSED
             TOTAL_PROCESSED += len(account_data) if isinstance(account_data, list) else 1
@@ -2523,12 +2560,21 @@ async def process_account(update, context, account_data, user_id, username):
                 with DATA_LOCK:
                     PROCESS_HISTORY[process_id]["status"] = "processing"
                     PROCESS_HISTORY[process_id]["start_time"] = datetime.now()
+                    PROCESS_HISTORY[process_id]["fb_status"] = "In Progress"
+                    PROCESS_HISTORY[process_id]["last_update"] = datetime.now()
 
                 accounts_to_process = account_data if isinstance(account_data, list) else [account_data]
 
                 for idx, account in enumerate(accounts_to_process, 1):
                     def status_cb(step_number, title, detail=""):
                         print(f"🔄 [Step {step_number}/6] {title} - {detail} (Process: {process_id})")
+                        with DATA_LOCK:
+                            if process_id in PROCESS_HISTORY:
+                                PROCESS_HISTORY[process_id]["current_step"] = step_number
+                                PROCESS_HISTORY[process_id]["current_step_title"] = title
+                                PROCESS_HISTORY[process_id]["status_detail"] = detail
+                                PROCESS_HISTORY[process_id]["fb_status"] = f"In Progress ({step_number}/6)"
+                                PROCESS_HISTORY[process_id]["last_update"] = datetime.now()
                         step_icons = {
                             1: pe("globe", "🌐"),
                             2: pe("gem", "🔑"),
@@ -2586,6 +2632,11 @@ async def process_account(update, context, account_data, user_id, username):
                     PROCESS_HISTORY[process_id]["end_time"] = datetime.now()
                     duration = (PROCESS_HISTORY[process_id]["end_time"] - PROCESS_HISTORY[process_id]["start_time"]).total_seconds()
                     PROCESS_HISTORY[process_id]["duration"] = duration
+                    PROCESS_HISTORY[process_id]["fb_status"] = "Fixed & Connected"
+                    PROCESS_HISTORY[process_id]["current_step"] = 6
+                    PROCESS_HISTORY[process_id]["current_step_title"] = "Finished"
+                    PROCESS_HISTORY[process_id]["status_detail"] = "FB fixing completed successfully"
+                    PROCESS_HISTORY[process_id]["last_update"] = datetime.now()
 
                 success_text = (
                     f"{pe('party')} <b>{bs('ACCOUNT CONNECTION FIX SUCCESSFUL!')}</b> {pe('gem')}\n\n"
@@ -2617,6 +2668,9 @@ async def process_account(update, context, account_data, user_id, username):
                     PROCESS_HISTORY[process_id]["status"] = "failed"
                     PROCESS_HISTORY[process_id]["error"] = str(e)
                     PROCESS_HISTORY[process_id]["end_time"] = datetime.now()
+                    PROCESS_HISTORY[process_id]["fb_status"] = "Failed"
+                    PROCESS_HISTORY[process_id]["status_detail"] = str(e)
+                    PROCESS_HISTORY[process_id]["last_update"] = datetime.now()
 
                 fail_text = (
                     f"{pe('cross')} <b>{bs('ACCOUNT CONNECTION FIX FAILED')}</b> {pe('stop')}\n\n"
